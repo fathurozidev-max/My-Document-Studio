@@ -1,0 +1,5 @@
+{
+  "version": "0.5.3",
+  "changelog": "Memperbaiki penyusunan template. Label formulir tidak lagi ikut masuk ke dokumen, kolom kosong dilewati, dan judul menggunakan isi yang diketik pengguna.",
+  "download_url": "https://github.com/fathurozidev-max/My-Document-Studio/releases/download/v0.5.3/My-Document-Studio-0.5.3.xpk"
+}
