@@ -1,0 +1,431 @@
+require "import"
+import "android.widget.*"
+import "android.view.*"
+import "android.content.Intent"
+import "android.app.AlertDialog"
+import "android.text.InputType"
+import "android.graphics.Color"
+import "android.graphics.Paint"
+import "android.graphics.Typeface"
+import "android.graphics.pdf.PdfDocument"
+import "java.io.File"
+import "java.io.FileOutputStream"
+import "java.io.FileInputStream"
+import "java.io.OutputStreamWriter"
+import "java.io.BufferedReader"
+import "java.io.InputStreamReader"
+import "java.util.zip.ZipOutputStream"
+import "java.util.zip.ZipEntry"
+
+activity.setTitle("My Document Studio 0.3.0")
+
+local currentUri = nil
+local currentName = "Dokumen Baru"
+local dirty = false
+local suppressDirty = false
+local editor, titleBox, statusView, countView, formatSpinner
+local selectedFormat = "DOCX"
+local PAGE_BREAK = "[[PEMISAH_HALAMAN]]"
+local TOC_MARKER = "[[DAFTAR_ISI_OTOMATIS]]"
+local formats = {"DOCX - Microsoft Word", "PDF - Dokumen baca", "TXT - Teks biasa", "RTF - Rich Text", "HTML - Halaman web", "MD - Markdown"}
+local formatCodes = {"docx", "pdf", "txt", "rtf", "html", "md"}
+local mimeTypes = {"application/vnd.openxmlformats-officedocument.wordprocessingml.document", "application/pdf", "text/plain", "application/rtf", "text/html", "text/markdown"}
+
+local function announce(s)
+  if statusView then statusView.setText(tostring(s)) end
+  if service then pcall(function() service.speak(tostring(s)) end) end
+end
+local function toast(s) Toast.makeText(activity, tostring(s), Toast.LENGTH_SHORT).show() end
+local function trim(s) return tostring(s or ""):gsub("^%s+",""):gsub("%s+$","") end
+local function safeBase(s)
+  s=trim(s):gsub("[\\/:*?\"<>|]","_"):gsub("%.[%w]+$","")
+  if s=="" then s="Dokumen" end
+  return s
+end
+local function getText() return tostring(editor.getText()) end
+local function xmlEscape(s)
+  return tostring(s):gsub("&","&amp;"):gsub("<","&lt;"):gsub(">","&gt;"):gsub('"',"&quot;"):gsub("'","&apos;")
+end
+local function rtfEscape(s)
+  s=tostring(s):gsub("\\","\\\\"):gsub("{","\\{"):gsub("}","\\}")
+  s=s:gsub("\r\n","\n"):gsub("\r","\n"):gsub("\n","\\par\n")
+  return s
+end
+local function markdownToHtml(s)
+  local out={}
+  local lines={}
+  for line in (tostring(s).."\n"):gmatch("(.-)\n") do lines[#lines+1]=line end
+  local headings={}
+  for _,line in ipairs(lines) do
+    local hashes,body=line:match("^(#+)%s+(.+)$")
+    if hashes then headings[#headings+1]={level=math.min(#hashes,3), title=body} end
+  end
+  local headingIndex=0
+  for _,line in ipairs(lines) do
+    local h, body=line:match("^(#+)%s+(.+)$")
+    if line==PAGE_BREAK then
+      out[#out+1]='<div style="break-before:page;page-break-before:always"></div>'
+    elseif line==TOC_MARKER then
+      out[#out+1]="<h1>Daftar Isi</h1><ol>"
+      for i,item in ipairs(headings) do
+        out[#out+1]='<li style="margin-left:'..tostring((item.level-1)*18)..'px"><a href="#judul'..i..'">'..xmlEscape(item.title)..'</a></li>'
+      end
+      out[#out+1]="</ol>"
+    elseif h then
+      headingIndex=headingIndex+1
+      local level=math.min(#h,3)
+      out[#out+1]='<h'..level..' id="judul'..headingIndex..'">'..xmlEscape(body)..'</h'..level..'>'
+    elseif line:match("^%s*[-*]%s+") then
+      out[#out+1]="<p>&bull; "..xmlEscape(line:gsub("^%s*[-*]%s+","")).."</p>"
+    elseif line:match("^%s*%d+%.%s+") then
+      out[#out+1]="<p>"..xmlEscape(line).."</p>"
+    elseif trim(line)=="" then out[#out+1]="<p></p>"
+    else out[#out+1]="<p>"..xmlEscape(line).."</p>" end
+  end
+  return "<!doctype html><html lang=\"id\"><head><meta charset=\"utf-8\"><title>Dokumen</title><style>body{font-family:Arial,sans-serif;line-height:1.6;margin:2.5cm}h1,h2,h3{color:#243b53}a{color:inherit;text-decoration:none}</style></head><body>"..table.concat(out,"\n").."</body></html>"
+end
+local function makeDocx(path, text)
+  local function entry(z, name, value)
+    z.putNextEntry(ZipEntry(name)); z.write(tostring(value):getBytes("UTF-8")); z.closeEntry()
+  end
+  local paras={}
+  for line in (tostring(text).."\n"):gmatch("(.-)\n") do
+    if line == PAGE_BREAK then
+      paras[#paras+1] = '<w:p><w:r><w:br w:type="page"/></w:r></w:p>'
+    elseif line == TOC_MARKER then
+      paras[#paras+1] = '<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> TOC \\o "1-3" \\h \\z \\u </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>Daftar isi akan diperbarui oleh aplikasi pengolah DOCX yang mendukung daftar isi otomatis.</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>'
+    else
+      local escaped=xmlEscape(line)
+      local pPr=""
+      local content=escaped
+      local hashes, heading=line:match("^(#+)%s+(.+)$")
+      if hashes then
+        local level=math.min(#hashes,3)
+        content=xmlEscape(heading)
+        pPr='<w:pPr><w:pStyle w:val="Heading'..level..'"/></w:pPr>'
+      end
+      paras[#paras+1]="<w:p>"..pPr.."<w:r><w:t xml:space=\"preserve\">"..content.."</w:t></w:r></w:p>"
+    end
+  end
+  local document='<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>'..table.concat(paras)..'<w:sectPr><w:footerReference w:type="default" r:id="rIdFooter"/><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr></w:body></w:document>'
+  local contentTypes='<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>'
+  local rels='<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>'
+  local styles='<?xml version="1.0" encoding="UTF-8"?><w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:style w:type="paragraph" w:styleId="Normal"><w:name w:val="Normal"/></w:style><w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:basedOn w:val="Normal"/><w:uiPriority w:val="9"/><w:qFormat/><w:pPr><w:outlineLvl w:val="0"/></w:pPr></w:style><w:style w:type="paragraph" w:styleId="Heading2"><w:name w:val="heading 2"/><w:basedOn w:val="Normal"/><w:uiPriority w:val="9"/><w:qFormat/><w:pPr><w:outlineLvl w:val="1"/></w:pPr></w:style><w:style w:type="paragraph" w:styleId="Heading3"><w:name w:val="heading 3"/><w:basedOn w:val="Normal"/><w:uiPriority w:val="9"/><w:qFormat/><w:pPr><w:outlineLvl w:val="2"/></w:pPr></w:style></w:styles>'
+  local settings='<?xml version="1.0" encoding="UTF-8"?><w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:updateFields w:val="true"/></w:settings>'
+  local docRels='<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdStyles" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/><Relationship Id="rIdSettings" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings" Target="settings.xml"/><Relationship Id="rIdFooter" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" Target="footer1.xml"/></Relationships>'
+  local footer='<?xml version="1.0" encoding="UTF-8"?><w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:t>Halaman </w:t></w:r><w:fldSimple w:instr="PAGE"><w:r><w:t>1</w:t></w:r></w:fldSimple></w:p></w:ftr>'
+  contentTypes=contentTypes:gsub('</Types>','<Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/><Override PartName="/word/settings.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml"/><Override PartName="/word/footer1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml"/></Types>')
+  local f=File(path); local z=ZipOutputStream(FileOutputStream(f))
+  local ok,err=pcall(function() entry(z,"[Content_Types].xml",contentTypes); entry(z,"_rels/.rels",rels); entry(z,"word/document.xml",document); entry(z,"word/styles.xml",styles); entry(z,"word/settings.xml",settings); entry(z,"word/footer1.xml",footer); entry(z,"word/_rels/document.xml.rels",docRels); z.close() end)
+  if not ok then pcall(function() z.close() end); return false,tostring(err) end
+  return true
+end
+local function makePdf(path, text)
+  local pdf=PdfDocument()
+  local paint=Paint(); paint.setColor(Color.BLACK); paint.setTextSize(11); paint.setAntiAlias(true)
+  local pageNo=1; local page=nil; local canvas=nil; local y=56; local x=48; local maxWidth=499; local lineHeight=17
+  local function newPage()
+    local info=PdfDocument.PageInfo.Builder(595,842,pageNo).create()
+    page=pdf.startPage(info); canvas=page.getCanvas(); y=56
+  end
+  local function finishPage()
+    if page then
+      paint.setTextSize(9)
+      canvas.drawText("Halaman "..tostring(pageNo), 500, 820, paint)
+      paint.setTextSize(11)
+      pdf.finishPage(page); page=nil
+    end
+  end
+  newPage()
+  local function drawLine(line)
+    if y>785 then finishPage(); pageNo=pageNo+1; newPage() end
+    canvas.drawText(line, x, y, paint); y=y+lineHeight
+  end
+  local sourceLines={}
+  for paragraph in (tostring(text).."\n"):gmatch("(.-)\n") do sourceLines[#sourceLines+1]=paragraph end
+  local headings={}
+  for index,paragraph in ipairs(sourceLines) do
+    local hashes,heading=paragraph:match("^(#+)%s+(.+)$")
+    if hashes then headings[#headings+1]={index=index, level=math.min(#hashes,3), title=heading} end
+  end
+  local simulatedPage,simulatedY=1,56
+  local pageByLine={}
+  local function simulateLine()
+    if simulatedY>785 then simulatedPage=simulatedPage+1; simulatedY=56 end
+    simulatedY=simulatedY+lineHeight
+  end
+  local function simulateParagraph(value)
+    local clean=value:gsub("^#+%s*","")
+    if clean=="" then simulateLine(); return end
+    local line=""
+    for word in clean:gmatch("%S+") do
+      local candidate=(line=="" and word or line.." "..word)
+      if paint.measureText(candidate)>maxWidth and line~="" then simulateLine(); line=word else line=candidate end
+    end
+    if line~="" then simulateLine() end
+    simulateLine()
+  end
+  local headingAt={}
+  for _,h in ipairs(headings) do headingAt[h.index]=h end
+  for index,paragraph in ipairs(sourceLines) do
+    if paragraph==PAGE_BREAK then simulatedPage=simulatedPage+1; simulatedY=56
+    elseif paragraph==TOC_MARKER then
+      simulateLine(); simulateLine()
+      for _,h in ipairs(headings) do simulateParagraph(string.rep("  ",h.level-1)..h.title.."  ........  888") end
+      simulateLine()
+    else
+      if headingAt[index] then pageByLine[index]=simulatedPage end
+      simulateParagraph(paragraph)
+    end
+  end
+  local tocLines={}
+  for _,h in ipairs(headings) do
+    tocLines[#tocLines+1]=string.rep("  ",h.level-1)..h.title.."  ........  "..tostring(pageByLine[h.index] or 1)
+  end
+  local function drawParagraph(paragraph)
+    local clean=paragraph:gsub("^#+%s*","")
+    if clean=="" then drawLine("") else
+      local words={}
+      for word in clean:gmatch("%S+") do words[#words+1]=word end
+      local line=""
+      for _,word in ipairs(words) do
+        local candidate=(line=="" and word or line.." "..word)
+        if paint.measureText(candidate)>maxWidth and line~="" then drawLine(line); line=word else line=candidate end
+      end
+      if line~="" then drawLine(line) end
+      drawLine("")
+    end
+  end
+  for _,paragraph in ipairs(sourceLines) do
+    if paragraph==PAGE_BREAK then
+      finishPage(); pageNo=pageNo+1; newPage()
+    elseif paragraph==TOC_MARKER then
+      drawLine("DAFTAR ISI"); drawLine("")
+      if #tocLines==0 then drawLine("Belum ada judul. Gunakan tombol Judul 1, Judul 2, atau Judul 3.")
+      else for _,entryText in ipairs(tocLines) do drawParagraph(entryText) end end
+      drawLine("")
+    else drawParagraph(paragraph) end
+  end
+  finishPage()
+  local out=FileOutputStream(File(path)); pdf.writeTo(out); out.flush(); out.close(); pdf.close()
+  return true
+end
+local function makeOutput(fmt, text)
+  if fmt=="txt" then return tostring(text):gsub("%[%[PEMISAH_HALAMAN%]%]", "\f") end
+  if fmt=="md" then return text end
+  if fmt=="html" then return markdownToHtml(text) end
+  if fmt=="rtf" then
+    local rtf=rtfEscape(text):gsub("%[%[PEMISAH_HALAMAN%]%]", "\\page "):gsub("%[%[DAFTAR_ISI_OTOMATIS%]%]", "Daftar isi: perbarui menggunakan aplikasi pengolah dokumen.")
+    return "{\\rtf1\\ansi\\deff0 {\\fonttbl{\\f0 Arial;}}\\f0\\fs22 "..rtf.."}"
+  end
+  return text
+end
+local function writeStream(uri, fmt, text)
+  local tempPath=nil
+  if fmt=="docx" or fmt=="pdf" then
+    tempPath=tostring(activity.getCacheDir().getAbsolutePath()).."/mds_export."..fmt
+    local ok,err
+    if fmt=="docx" then ok,err=makeDocx(tempPath,text)
+    else ok,err=pcall(makePdf,tempPath,text); if not ok then err=tostring(err) end end
+    if not ok then return false,tostring(err) end
+    local input=nil; local output=nil
+    local copied,copyError=pcall(function()
+      input=FileInputStream(File(tempPath))
+      output=activity.getContentResolver().openOutputStream(uri,"w")
+      if output==nil then error("Tujuan penyimpanan tidak dapat dibuka") end
+      local buffer=byte[8192]
+      while true do
+        local n=input.read(buffer)
+        if n==-1 then break end
+        output.write(buffer,0,n)
+      end
+      output.flush(); output.close(); output=nil
+      input.close(); input=nil
+    end)
+    if output~=nil then pcall(function() output.close() end) end
+    if input~=nil then pcall(function() input.close() end) end
+    pcall(function() File(tempPath).delete() end)
+    if not copied then return false,tostring(copyError) end
+    return true
+  end
+  local output=nil
+  local ok,err=pcall(function()
+    output=activity.getContentResolver().openOutputStream(uri,"w")
+    if output==nil then error("Tujuan penyimpanan tidak dapat dibuka") end
+    local writer=OutputStreamWriter(output,"UTF-8")
+    writer.write(makeOutput(fmt,text)); writer.flush(); writer.close(); output=nil
+  end)
+  if output~=nil then pcall(function() output.close() end) end
+  if not ok then return false,tostring(err) end
+  return true
+end
+local function getFormatIndex()
+  local pos=formatSpinner.getSelectedItemPosition()+1
+  return formatCodes[pos],mimeTypes[pos]
+end
+local function suggestedName()
+  local fmt=getFormatIndex()
+  return safeBase(titleBox.getText()).."."..fmt
+end
+local function saveAs()
+  local fmt,mime=getFormatIndex()
+  local intent=Intent(Intent.ACTION_CREATE_DOCUMENT)
+  intent.addCategory(Intent.CATEGORY_OPENABLE); intent.setType(mime)
+  intent.putExtra(Intent.EXTRA_TITLE,suggestedName())
+  activity.startActivityForResult(intent,4102)
+end
+local function saveCurrent()
+  if currentUri==nil then saveAs(); return end
+  local fmt=getFormatIndex(); local ok,err=writeStream(currentUri,fmt,getText())
+  if ok then dirty=false; announce("Dokumen berhasil disimpan dalam format "..fmt:upper()) else announce("Gagal menyimpan dokumen: "..tostring(err)) end
+end
+local function confirmDiscard(action)
+  if not dirty then action(); return end
+  AlertDialog.Builder(activity).setTitle("Perubahan belum disimpan").setMessage("Simpan perubahan sebelum melanjutkan?")
+    .setPositiveButton("Simpan",function() saveAs() end)
+    .setNegativeButton("Buang perubahan",function() action() end)
+    .setNeutralButton("Batal",nil).show()
+end
+local function newDocument()
+  confirmDiscard(function() currentUri=nil; currentName="Dokumen Baru"; titleBox.setText(currentName); editor.setText(""); dirty=false; announce("Dokumen baru siap") end)
+end
+local function openDocument()
+  confirmDiscard(function()
+    local intent=Intent(Intent.ACTION_OPEN_DOCUMENT); intent.addCategory(Intent.CATEGORY_OPENABLE); intent.setType("text/*")
+    activity.startActivityForResult(intent,4101)
+  end)
+end
+function onActivityResult(requestCode,resultCode,data)
+  if resultCode~=-1 or data==nil then announce("Pemilihan berkas dibatalkan"); return end
+  local uri=data.getData(); if uri==nil then announce("Berkas tidak ditemukan"); return end
+  if requestCode==4101 then
+    local stream=activity.getContentResolver().openInputStream(uri)
+    if stream==nil then announce("Tidak dapat membuka berkas"); return end
+    local reader=BufferedReader(InputStreamReader(stream,"UTF-8")); local lines={}; local line=reader.readLine()
+    while line~=nil do lines[#lines+1]=tostring(line); line=reader.readLine() end
+    reader.close(); currentUri=uri; currentName=tostring(uri.getLastPathSegment() or "Dokumen")
+    titleBox.setText(currentName); editor.setText(table.concat(lines,"\n")); dirty=false
+    announce("Berkas teks dibuka. Untuk DOCX atau PDF, gunakan aplikasi pembaca yang sesuai.")
+  elseif requestCode==4102 then
+    local fmt=getFormatIndex(); local ok,err=writeStream(uri,fmt,getText())
+    if ok then currentUri=uri; currentName=suggestedName(); dirty=false; announce("Berhasil menyimpan sebagai "..fmt:upper())
+    else announce("Gagal menyimpan: "..tostring(err)) end
+  end
+end
+local function updateCount()
+  local s=getText(); local words=0; for _ in s:gmatch("%S+") do words=words+1 end
+  local chars=utf8.len(s) or #s; local paras=0
+  for line in (s.."\n"):gmatch("(.-)\n") do if trim(line)~="" then paras=paras+1 end end
+  countView.setText("Kata "..words.."  |  Karakter "..chars.."  |  Paragraf "..paras)
+end
+local function addButton(parent,label,callback)
+  local b=Button(activity); b.setText(label); b.setContentDescription(label); b.setAllCaps(false)
+  b.setTextSize(15); b.setOnClickListener(function() callback() end)
+  local lp=LinearLayout.LayoutParams(-1,-2); lp.setMargins(0,3,0,3); parent.addView(b,lp); return b
+end
+local function section(parent,label)
+  local t=TextView(activity); t.setText(label); t.setTextSize(18); t.setTypeface(Typeface.DEFAULT,Typeface.BOLD); t.setTextColor(Color.rgb(30,70,105)); t.setPadding(0,20,0,8); parent.addView(t)
+end
+local function askText(title,hint,callback)
+  local input=EditText(activity); input.setHint(hint); input.setSingleLine(true)
+  AlertDialog.Builder(activity).setTitle(title).setView(input).setPositiveButton("Terapkan",function() callback(tostring(input.getText())) end).setNegativeButton("Batal",nil).show()
+end
+local function insertText(value)
+  local a=editor.getSelectionStart(); local b=editor.getSelectionEnd(); if a<0 then a=editor.length() end; if b<0 then b=a end
+  editor.getText().replace(math.min(a,b),math.max(a,b),value); editor.setSelection(math.min(a,b)+#value); dirty=true; updateCount()
+end
+local function findText()
+  askText("Cari teks","Masukkan kata",function(q)
+    if q=="" then announce("Kata pencarian kosong"); return end
+    local s=getText(); local p=s:find(q,math.max(1,editor.getSelectionEnd()+1),true) or s:find(q,1,true)
+    if p then editor.requestFocus(); editor.setSelection(p-1,p-1+#q); announce("Teks ditemukan") else announce("Teks tidak ditemukan") end
+  end)
+end
+local function replaceText()
+  askText("Cari teks","Teks yang dicari",function(q)
+    if q=="" then announce("Teks pencarian kosong"); return end
+    askText("Ganti dengan","Teks pengganti",function(r)
+      local s=getText(); local n=0; local out={}; local at=1
+      while true do local a,b=s:find(q,at,true); if not a then out[#out+1]=s:sub(at); break end
+        out[#out+1]=s:sub(at,a-1); out[#out+1]=r; at=b+1; n=n+1 end
+      if n>0 then editor.setText(table.concat(out)); dirty=true; announce("Mengganti "..n.." bagian"); updateCount() else announce("Teks tidak ditemukan") end
+    end)
+  end)
+end
+
+local function insertPageBreak()
+  insertText("\n"..PAGE_BREAK.."\n")
+  announce("Pemisah halaman disisipkan. Saat ekspor PDF atau DOCX, penanda ini menjadi pemisah halaman.")
+end
+local function insertToc()
+  if getText():find(TOC_MARKER,1,true) then
+    announce("Penanda daftar isi sudah ada. Isinya akan diperbarui otomatis saat ekspor berdasarkan judul terbaru.")
+    return
+  end
+  if not getText():find("^#+%s+",1) and not getText():find("\n#+%s+") then
+    announce("Belum ada judul. Tambahkan Judul 1, Judul 2, atau Judul 3 terlebih dahulu.")
+    return
+  end
+  insertText("\n"..TOC_MARKER.."\n")
+  announce("Penanda daftar isi otomatis disisipkan. PDF akan menyusun daftar dari judul. DOCX menggunakan field daftar isi yang dapat diperbarui di Microsoft Word.")
+end
+local function documentStructure()
+  local headings=0; local breaks=0
+  for line in (getText().."\n"):gmatch("(.-)\n") do
+    if line:match("^#+%s+.+") then headings=headings+1 end
+    if line==PAGE_BREAK then breaks=breaks+1 end
+  end
+  announce("Struktur dokumen. "..headings.." judul, "..breaks.." pemisah halaman, "..(getText():find(TOC_MARKER,1,true) and "sudah memiliki penanda daftar isi" or "belum memiliki daftar isi"))
+end
+local root=LinearLayout(activity); root.setOrientation(1); root.setPadding(16,12,16,16); root.setBackgroundColor(Color.rgb(246,248,251))
+local scroll=ScrollView(activity); scroll.setFillViewport(true)
+local header=TextView(activity); header.setText("MY DOCUMENT STUDIO\nPengolah dokumen aksesibel | Versi 0.3.0"); header.setTextSize(20); header.setTypeface(Typeface.DEFAULT,Typeface.BOLD); header.setTextColor(Color.rgb(25,54,82)); header.setPadding(4,8,4,12); root.addView(header)
+section(root,"Dokumen")
+local titleLabel=TextView(activity); titleLabel.setText("Nama dokumen"); titleLabel.setTextSize(14); root.addView(titleLabel)
+titleBox=EditText(activity); titleBox.setSingleLine(true); titleBox.setHint("Contoh: Laporan Kegiatan"); titleBox.setText(currentName); titleBox.setContentDescription("Nama dokumen"); root.addView(titleBox)
+local fileActions=LinearLayout(activity); fileActions.setOrientation(1); root.addView(fileActions)
+addButton(fileActions,"Dokumen baru",newDocument)
+addButton(fileActions,"Buka dokumen",openDocument)
+addButton(fileActions,"Simpan",saveCurrent)
+addButton(fileActions,"Simpan sebagai...",saveAs)
+section(root,"Format berkas")
+local formatLabel=TextView(activity); formatLabel.setText("Pilih format untuk penyimpanan"); formatLabel.setTextSize(14); root.addView(formatLabel)
+formatSpinner=Spinner(activity); local adapter=ArrayAdapter(activity,android.R.layout.simple_spinner_item,formats); adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item); formatSpinner.setAdapter(adapter); formatSpinner.setSelection(0); formatSpinner.setContentDescription("Format berkas untuk disimpan"); root.addView(formatSpinner)
+local previousFormat="docx"
+formatSpinner.setOnItemSelectedListener(luajava.createProxy("android.widget.AdapterView$OnItemSelectedListener",{
+  onItemSelected=function(parent,view,position,id)
+    local newFormat=formatCodes[position+1]
+    if previousFormat~=newFormat and currentUri~=nil then
+      currentUri=nil
+      announce("Format berubah. Gunakan Simpan Sebagai untuk membuat berkas dengan format baru.")
+    end
+    previousFormat=newFormat
+  end,
+  onNothingSelected=function(parent) end
+}))
+section(root,"Editor dokumen")
+local editorLabel=TextView(activity); editorLabel.setText("Isi dokumen"); editorLabel.setTextSize(14); root.addView(editorLabel)
+editor=EditText(activity); editor.setGravity(Gravity.TOP); editor.setTextSize(18); editor.setHint("Mulai menulis di sini"); editor.setContentDescription("Editor dokumen. Ketik dan edit isi dokumen di sini"); editor.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES); editor.setMinLines(14); editor.setSingleLine(false); editor.setPadding(12,12,12,12); editor.setBackgroundColor(Color.WHITE)
+local ep=LinearLayout.LayoutParams(-1,-2); ep.setMargins(0,4,0,4); root.addView(editor,ep)
+section(root,"Judul bab dan subjudul")
+local structure=LinearLayout(activity); structure.setOrientation(1); root.addView(structure)
+addButton(structure,"Sisipkan Judul 1. Untuk judul bab utama",function() insertText("\n# ") end)
+addButton(structure,"Sisipkan Judul 2. Untuk subjudul",function() insertText("\n## ") end)
+addButton(structure,"Sisipkan Judul 3. Untuk subbagian",function() insertText("\n### ") end)
+section(root,"Daftar dan pemisah halaman")
+local layoutTools=LinearLayout(activity); layoutTools.setOrientation(1); root.addView(layoutTools)
+addButton(layoutTools,"Sisipkan daftar berpoin",function() insertText("\n- ") end)
+addButton(layoutTools,"Sisipkan daftar bernomor",function() insertText("\n1. ") end)
+addButton(layoutTools,"Mulai halaman baru. Sisipkan pemisah halaman",insertPageBreak)
+section(root,"Daftar isi otomatis")
+local tocHint=TextView(activity); tocHint.setText("Daftar isi dibuat dari Judul 1, Judul 2, dan Judul 3. Jika judul berubah, sisipkan kembali daftar isi."); tocHint.setTextSize(14); tocHint.setPadding(4,2,4,8); root.addView(tocHint)
+local tocTools=LinearLayout(activity); tocTools.setOrientation(1); root.addView(tocTools)
+addButton(tocTools,"Sisipkan daftar isi otomatis",insertToc)
+addButton(tocTools,"Periksa struktur dokumen",documentStructure)
+section(root,"Alat penulisan")
+local tools=LinearLayout(activity); tools.setOrientation(1); root.addView(tools)
+addButton(tools,"Cari teks",findText); addButton(tools,"Ganti teks",replaceText)
+countView=TextView(activity); countView.setTextSize(14); countView.setPadding(4,12,4,8); root.addView(countView)
+statusView=TextView(activity); statusView.setText("Siap. Pilih format, lalu simpan dokumen."); statusView.setTextSize(14); statusView.setPadding(4,8,4,12); statusView.setContentDescription("Status dokumen"); root.addView(statusView)
+editor.addTextChangedListener(luajava.createProxy("android.text.TextWatcher",{beforeTextChanged=function(s,a,c,f) end,onTextChanged=function(s,a,b,c) if not suppressDirty then dirty=true end; updateCount() end,afterTextChanged=function(s) end}))
+scroll.addView(root); activity.setContentView(scroll); updateCount(); announce("My Document Studio versi 0.3.0 siap. Gunakan tombol Sisipkan pemisah halaman untuk memulai halaman baru, dan Buat daftar isi otomatis setelah menambahkan judul.")
