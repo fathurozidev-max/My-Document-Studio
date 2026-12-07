@@ -1,0 +1,5 @@
+{
+  "version": "0.5.0",
+  "changelog": "Menambahkan penyimpanan draf otomatis dan pemulihan, Undo/Redo, navigasi judul dokumen, template novel/artikel/makalah, serta statistik pemisah halaman.",
+  "download_url": "https://github.com/fathurozidev-max/My-Document-Studio/releases/latest"
+}
